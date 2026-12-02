@@ -6,6 +6,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.os.Build
 import android.util.Size
 import java.util.Locale
 import kotlin.math.abs
@@ -157,7 +158,7 @@ class LensRepository(ctx: Context) {
         return ZoomEntry(l, zoom, ratio, fmtRatio(ratio), (l.eq35 * zoom).roundToInt().toString())
     }
 
-    private fun fmtRatio(r: Float): String {
+    fun fmtRatio(r: Float): String {
         if (r >= 0.95f) {
             val n = r.roundToInt()
             if (abs(r - n) <= 0.35f) return n.toString()
@@ -165,17 +166,73 @@ class LensRepository(ctx: Context) {
         return String.format(Locale.US, "%.1f", r).replace('.', ',')
     }
 
-    fun previewSize(lens: LensInfo): Size {
-        val map = chars[lens.id]?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?: return Size(1280, 720)
+    fun previewSize(lens: LensInfo): Size = previewSizeFor(chars[lens.id], lens.jpegSize)
+
+    /** Kích thước luồng YUV cho Live Art: cùng tỉ lệ ảnh JPEG, rộng ≤ 1280, lớn nhất có thể. */
+    fun liveSizeFor(c: CameraCharacteristics?, jpeg: Size): Size {
+        val map = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return Size(1280, 960)
+        val sizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: return Size(1280, 960)
+        val target = jpeg.width.toFloat() / jpeg.height
+        return sizes.filter { it.width <= 1280 && it.width >= 640 && abs(it.width.toFloat() / it.height - target) < 0.02f }
+            .maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.filter { it.width <= 1280 }.maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.first()
+    }
+
+    fun previewSizeFor(c: CameraCharacteristics?, jpeg: Size): Size {
+        val map = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return Size(1280, 720)
         val sizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return Size(1280, 720)
-        val target = lens.jpegSize.width.toFloat() / lens.jpegSize.height
+        val target = jpeg.width.toFloat() / jpeg.height
         val ok = sizes.filter {
             it.width <= 1920 && it.height <= 1440 && abs(it.width.toFloat() / it.height - target) < 0.02f
         }
         return ok.maxByOrNull { it.width.toLong() * it.height }
             ?: sizes.filter { it.width <= 1920 }.maxByOrNull { it.width.toLong() * it.height }
             ?: sizes.first()
+    }
+
+    /**
+     * Kích thước JPEG tối đa để chụp HQ (vd. 50MP; mặc định máy gộp điểm ảnh xuống ~12,5MP). Trả về (kích thước, cần chế độ cảm biến
+     * "độ phân giải tối đa"?). Tìm theo thứ tự:
+     *  1) danh sách "độ phân giải cao" của bản đồ luồng thường (getHighResolutionOutputSizes) — nhiều máy giấu 50MP ở đây, chụp bình thường;
+     *  2) bản đồ độ phân giải tối đa (Android 12+, cần SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION).
+     */
+    fun hqPick(lens: LensInfo): Pair<Size, Boolean>? {
+        val c = chars[lens.id] ?: return null
+        val base = lens.jpegSize.width.toLong() * lens.jpegSize.height * 3L / 2L
+        return try {
+            val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val hi = map?.getHighResolutionOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+            if (hi != null && hi.width.toLong() * hi.height >= base) return hi to false
+            if (Build.VERSION.SDK_INT < 31) return null
+            val big = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                ?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height } ?: return null
+            if (c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE_MAXIMUM_RESOLUTION) == null) return null
+            if (big.width.toLong() * big.height >= base) big to true else null
+        } catch (_: Throwable) { null }
+    }
+
+    fun hqSize(lens: LensInfo): Size? = hqPick(lens)?.first
+
+    fun hqSupported(): Boolean = lenses.any { !it.hidden && hqSize(it) != null }
+
+    fun maxJpeg(c: CameraCharacteristics?): Size? =
+        c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+
+    /** Camera sau "chính" có thể mở được (thường là camera logic) – dùng để zoom tới tele/ultra-wide bị ẩn. */
+    fun fallbackBackId(): String? {
+        val cands = listedIds.filter { id ->
+            val c = chars[id]
+            c != null && c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                    ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE) == true
+        }
+        return cands.maxByOrNull { id ->
+            if (Build.VERSION.SDK_INT >= 30)
+                chars[id]?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 1f
+            else 1f
+        } ?: cands.firstOrNull()
     }
 
     private fun f1(v: Float) = String.format(Locale.US, "%.1f", v)
@@ -204,7 +261,11 @@ class LensRepository(ctx: Context) {
                 .append(l.jpegSize.height).append(")\n")
             sb.append("   OIS: ").append(if (l.hasOis) "có" else "không")
                 .append(" · RAW: ").append(if (l.rawSize != null) "có" else "không")
-                .append(" · Mở: ").append(if (l.standalone) "trực tiếp" else "qua camera logic ${l.parentId}")
+                .append(" · Mở: ").append(if (l.standalone) "trực tiếp" else if (l.parentId != null) "qua camera logic ${l.parentId}" else "qua zoom camera ${fallbackBackId()}")
+                .append("\n")
+            val hz = hqSize(l)
+            sb.append("   HQ (độ phân giải tối đa): ")
+                .append(if (hz != null) "${hz.width}×${hz.height}" + (if (hqPick(l)?.second == true) " (chế độ tối đa)" else " (danh sách độ phân giải cao)") else "máy không mở cho app")
                 .append("\n\n")
         }
         return sb.toString()

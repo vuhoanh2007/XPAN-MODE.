@@ -11,13 +11,28 @@ android {
         applicationId = "com.xpanmode.app"
         minSdk = 29          // Camera2 physical camera id (API 28+) + MediaStore scoped storage (API 29+)
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 28
+        versionName = "5.1"
+    }
+
+    // Keystore cố định nằm trong repo: mọi bản build (GitHub Actions hay máy bạn) đều ký cùng một chữ ký,
+    // nên cài đè (update) không còn báo xung đột chữ ký.
+    signingConfigs {
+        create("xpan") {
+            storeFile = file("xpan-release.keystore")
+            storePassword = "xpanmode"
+            keyAlias = "xpan"
+            keyPassword = "xpanmode"
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("xpan")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("xpan")
         }
     }
     compileOptions {
